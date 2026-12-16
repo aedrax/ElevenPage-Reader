@@ -35,7 +35,7 @@
 
 /**
  * Blocks read as paragraphs: plain <p>, and Tiptap/ProseMirror node view
- * lines, which render as <div data-node-view-content> (as in Shipyard)
+ * lines, which render as <div data-node-view-content>
  */
 const BLOCK_SELECTOR = 'p, [data-node-view-content]';
 

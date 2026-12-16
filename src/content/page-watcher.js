@@ -1,5 +1,5 @@
 // ElevenPage Reader - Page Watcher
-// Single-page apps (such as Shipyard) render and re-render their text after
+// Single-page apps render and re-render their text after
 // the content script starts, so paragraphs are re-read when the page settles.
 
 const OWN_ELEMENT_SELECTOR = '[class^="elevenlabs-"], [class*=" elevenlabs-"]';
