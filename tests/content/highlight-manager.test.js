@@ -1,545 +1,140 @@
 /**
- * Property-based tests for highlight manager module
- * 
- * Feature: elevenlabs-reader
+ * Tests for the highlight manager. Highlights are CSS Custom Highlight API
+ * ranges, so the page DOM must stay byte-for-byte unchanged while reading.
  */
 
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach } from 'vitest';
 import * as fc from 'fast-check';
 import { JSDOM } from 'jsdom';
 
-// Import the highlight manager module
 import {
   HighlightManager,
-  SENTENCE_HIGHLIGHT_CLASS,
-  WORD_HIGHLIGHT_CLASS
+  SENTENCE_HIGHLIGHT_NAME,
+  WORD_HIGHLIGHT_NAME
 } from '../../src/content/highlight-manager.js';
+import { parsePageContent, escapeHtml } from '../../src/content/text-parser.js';
 
-// Import text parser for creating test content
-import {
-  parsePageContent,
-  wrapWordsInSpans,
-  escapeHtml
-} from '../../src/content/text-parser.js';
-
-/**
- * Helper to create a DOM document with paragraphs
- * @param {string[]} paragraphTexts - Array of paragraph text contents
- * @returns {{dom: JSDOM, document: Document}} JSDOM instance and document
- */
-function createDocument(paragraphTexts) {
-  const html = `
-    <!DOCTYPE html>
-    <html>
-      <body>
-        <main>
-          ${paragraphTexts.map(text => `<p>${escapeHtml(text)}</p>`).join('\n')}
-        </main>
-      </body>
-    </html>
-  `;
-  const dom = new JSDOM(html);
-  return { dom, document: dom.window.document };
+class FakeHighlight {
+  constructor(...ranges) {
+    this.ranges = ranges;
+  }
 }
 
-/**
- * Helper to set up a document with parsed and wrapped content
- * @param {string[]} paragraphTexts - Array of paragraph text contents
- * @returns {{dom: JSDOM, document: Document, parsedContent: ParsedContent, highlightManager: HighlightManager}}
- */
-function setupTestEnvironment(paragraphTexts) {
-  const { dom, document } = createDocument(paragraphTexts);
-  
-  // Set up global document for highlight manager
-  global.document = document;
+function setup(bodyHtml) {
+  const dom = new JSDOM(`<!DOCTYPE html><html><body><main>${bodyHtml}</main></body></html>`);
+  global.document = dom.window.document;
   global.window = dom.window;
-  
-  // Parse content
-  const parsedContent = parsePageContent(document);
-  
-  // Wrap words in spans for each paragraph
-  parsedContent.paragraphs.forEach((paragraph, index) => {
-    wrapWordsInSpans(paragraph.element, index, paragraph.sentences);
-  });
-  
-  // Create highlight manager
+  global.Highlight = FakeHighlight;
+  global.CSS = { highlights: new Map() };
+  const parsedContent = parsePageContent(dom.window.document);
   const highlightManager = new HighlightManager();
   highlightManager.setParsedContent(parsedContent);
-  
-  return { dom, document, parsedContent, highlightManager };
+  return { document: dom.window.document, parsedContent, highlightManager };
 }
 
-/**
- * Arbitrary for generating valid paragraph text
- */
-const validParagraphTextArbitrary = fc.array(
-  fc.stringOf(fc.char16bits().filter(c => /[a-zA-Z0-9]/.test(c)), { minLength: 1, maxLength: 15 }),
-  { minLength: 1, maxLength: 10 }
-).map(words => words.join(' ') + '.');
+const highlighted = (name) => {
+  const entry = CSS.highlights.get(name);
+  return entry ? entry.ranges.map(r => r.toString()) : [];
+};
 
-/**
- * Arbitrary for generating multiple sentences
- */
-const multipleSentencesArbitrary = fc.array(
-  fc.array(
-    fc.stringOf(fc.char16bits().filter(c => /[a-zA-Z0-9]/.test(c)), { minLength: 1, maxLength: 10 }),
-    { minLength: 2, maxLength: 6 }
-  ).map(words => words.join(' ') + '.'),
-  { minLength: 2, maxLength: 4 }
-).map(sentences => sentences.join(' '));
-
-describe('Highlight Manager Module - Property Tests', () => {
-  
-  afterEach(() => {
-    // Clean up global document
-    delete global.document;
-    delete global.window;
+describe('HighlightManager', () => {
+  beforeEach(() => {
+    delete global.CSS;
+    delete global.Highlight;
   });
 
-  /**
-   * Property 6: Sentence Highlight Exclusivity
-   * For any playback state where audio is playing, exactly one sentence should
-   * have the sentence highlight class applied, and all other sentences should
-   * not have the highlight class.
-   */
-  describe('Property 6: Sentence Highlight Exclusivity', () => {
-    
-    it('should highlight exactly one sentence at a time', () => {
-      fc.assert(
-        fc.property(
-          // Generate multiple paragraphs with multiple sentences each
-          fc.array(multipleSentencesArbitrary, { minLength: 1, maxLength: 3 }),
-          // Generate random paragraph and sentence indices to highlight
-          fc.nat({ max: 2 }),
-          fc.nat({ max: 3 }),
-          (paragraphTexts, paragraphIndexRaw, sentenceIndexRaw) => {
-            const { document, parsedContent, highlightManager } = setupTestEnvironment(paragraphTexts);
-            
-            // Ensure indices are within bounds
-            if (parsedContent.paragraphs.length === 0) {
-              return true; // No content to test
-            }
-            
-            const paragraphIndex = paragraphIndexRaw % parsedContent.paragraphs.length;
-            const paragraph = parsedContent.paragraphs[paragraphIndex];
-            
-            if (paragraph.sentences.length === 0) {
-              return true; // No sentences to test
-            }
-            
-            const sentenceIndex = sentenceIndexRaw % paragraph.sentences.length;
-            
-            // Highlight the sentence
-            highlightManager.highlightSentence(paragraphIndex, sentenceIndex);
-            
-            // Count highlighted sentences
-            const highlightedSentences = document.querySelectorAll(`.${SENTENCE_HIGHLIGHT_CLASS}`);
-            
-            // Should have exactly one highlighted sentence
-            return highlightedSentences.length === 1;
-          }
-        ),
-        { numRuns: 100 }
-      );
-    });
+  it('highlights a word inside inline markup without changing the page', () => {
+    const { document, highlightManager } = setup('<p>Hello <b>bold</b> world. Next one.</p>');
+    const before = document.body.innerHTML;
 
-    it('should remove previous sentence highlight when highlighting a new sentence', () => {
-      fc.assert(
-        fc.property(
-          // Generate paragraphs with multiple sentences
-          fc.array(multipleSentencesArbitrary, { minLength: 2, maxLength: 3 }),
-          // Generate two different sentence positions to highlight sequentially
-          fc.tuple(fc.nat({ max: 2 }), fc.nat({ max: 3 })),
-          fc.tuple(fc.nat({ max: 2 }), fc.nat({ max: 3 })),
-          (paragraphTexts, firstPos, secondPos) => {
-            const { document, parsedContent, highlightManager } = setupTestEnvironment(paragraphTexts);
-            
-            if (parsedContent.paragraphs.length === 0) {
-              return true;
-            }
-            
-            // Calculate valid indices for first highlight
-            const firstParagraphIndex = firstPos[0] % parsedContent.paragraphs.length;
-            const firstParagraph = parsedContent.paragraphs[firstParagraphIndex];
-            
-            if (firstParagraph.sentences.length === 0) {
-              return true;
-            }
-            
-            const firstSentenceIndex = firstPos[1] % firstParagraph.sentences.length;
-            
-            // Calculate valid indices for second highlight
-            const secondParagraphIndex = secondPos[0] % parsedContent.paragraphs.length;
-            const secondParagraph = parsedContent.paragraphs[secondParagraphIndex];
-            
-            if (secondParagraph.sentences.length === 0) {
-              return true;
-            }
-            
-            const secondSentenceIndex = secondPos[1] % secondParagraph.sentences.length;
-            
-            // Highlight first sentence
-            highlightManager.highlightSentence(firstParagraphIndex, firstSentenceIndex);
-            
-            // Highlight second sentence
-            highlightManager.highlightSentence(secondParagraphIndex, secondSentenceIndex);
-            
-            // Count highlighted sentences - should still be exactly one
-            const highlightedSentences = document.querySelectorAll(`.${SENTENCE_HIGHLIGHT_CLASS}`);
-            
-            return highlightedSentences.length === 1;
-          }
-        ),
-        { numRuns: 100 }
-      );
-    });
+    highlightManager.highlightWord(0, 0, 1);
 
-    it('should clear all sentence highlights when clearHighlights is called', () => {
-      fc.assert(
-        fc.property(
-          fc.array(multipleSentencesArbitrary, { minLength: 1, maxLength: 3 }),
-          fc.nat({ max: 2 }),
-          fc.nat({ max: 3 }),
-          (paragraphTexts, paragraphIndexRaw, sentenceIndexRaw) => {
-            const { document, parsedContent, highlightManager } = setupTestEnvironment(paragraphTexts);
-            
-            if (parsedContent.paragraphs.length === 0) {
-              return true;
-            }
-            
-            const paragraphIndex = paragraphIndexRaw % parsedContent.paragraphs.length;
-            const paragraph = parsedContent.paragraphs[paragraphIndex];
-            
-            if (paragraph.sentences.length === 0) {
-              return true;
-            }
-            
-            const sentenceIndex = sentenceIndexRaw % paragraph.sentences.length;
-            
-            // Highlight a sentence
-            highlightManager.highlightSentence(paragraphIndex, sentenceIndex);
-            
-            // Clear highlights
-            highlightManager.clearHighlights();
-            
-            // Should have no highlighted sentences
-            const highlightedSentences = document.querySelectorAll(`.${SENTENCE_HIGHLIGHT_CLASS}`);
-            
-            return highlightedSentences.length === 0;
-          }
-        ),
-        { numRuns: 100 }
-      );
-    });
+    expect(highlighted(WORD_HIGHLIGHT_NAME)).toEqual(['bold']);
+    expect(highlighted(SENTENCE_HIGHLIGHT_NAME)).toEqual(['Hello bold world.']);
+    expect(document.body.innerHTML).toBe(before);
   });
 
-  /**
-   * Property 7: Word Highlight Exclusivity
-   * For any playback state where audio is playing with valid alignment data,
-   * exactly one word should have the word highlight class applied, and all
-   * other words should not have the highlight class.
-   */
-  describe('Property 7: Word Highlight Exclusivity', () => {
-    
-    it('should highlight exactly one word at a time', () => {
-      fc.assert(
-        fc.property(
-          // Generate paragraphs with multiple words
-          fc.array(validParagraphTextArbitrary, { minLength: 1, maxLength: 3 }),
-          // Generate random indices for word to highlight
-          fc.nat({ max: 2 }),
-          fc.nat({ max: 3 }),
-          fc.nat({ max: 9 }),
-          (paragraphTexts, paragraphIndexRaw, sentenceIndexRaw, wordIndexRaw) => {
-            const { document, parsedContent, highlightManager } = setupTestEnvironment(paragraphTexts);
-            
-            if (parsedContent.paragraphs.length === 0) {
-              return true;
-            }
-            
-            const paragraphIndex = paragraphIndexRaw % parsedContent.paragraphs.length;
-            const paragraph = parsedContent.paragraphs[paragraphIndex];
-            
-            if (paragraph.sentences.length === 0) {
-              return true;
-            }
-            
-            const sentenceIndex = sentenceIndexRaw % paragraph.sentences.length;
-            const sentence = paragraph.sentences[sentenceIndex];
-            
-            if (sentence.words.length === 0) {
-              return true;
-            }
-            
-            const wordIndex = wordIndexRaw % sentence.words.length;
-            
-            // Highlight the word
-            highlightManager.highlightWord(paragraphIndex, sentenceIndex, wordIndex);
-            
-            // Count highlighted words
-            const highlightedWords = document.querySelectorAll(`.${WORD_HIGHLIGHT_CLASS}`);
-            
-            // Should have exactly one highlighted word
-            return highlightedWords.length === 1;
-          }
-        ),
-        { numRuns: 100 }
-      );
-    });
+  it('keeps exactly one word and one sentence highlighted', () => {
+    const { highlightManager } = setup('<p>One two. Three four.</p>');
 
-    it('should remove previous word highlight when highlighting a new word', () => {
-      fc.assert(
-        fc.property(
-          fc.array(validParagraphTextArbitrary, { minLength: 1, maxLength: 3 }),
-          // Generate two different word positions
-          fc.tuple(fc.nat({ max: 2 }), fc.nat({ max: 3 }), fc.nat({ max: 9 })),
-          fc.tuple(fc.nat({ max: 2 }), fc.nat({ max: 3 }), fc.nat({ max: 9 })),
-          (paragraphTexts, firstPos, secondPos) => {
-            const { document, parsedContent, highlightManager } = setupTestEnvironment(paragraphTexts);
-            
-            if (parsedContent.paragraphs.length === 0) {
-              return true;
-            }
-            
-            // Calculate valid indices for first word
-            const firstParagraphIndex = firstPos[0] % parsedContent.paragraphs.length;
-            const firstParagraph = parsedContent.paragraphs[firstParagraphIndex];
-            
-            if (firstParagraph.sentences.length === 0) {
-              return true;
-            }
-            
-            const firstSentenceIndex = firstPos[1] % firstParagraph.sentences.length;
-            const firstSentence = firstParagraph.sentences[firstSentenceIndex];
-            
-            if (firstSentence.words.length === 0) {
-              return true;
-            }
-            
-            const firstWordIndex = firstPos[2] % firstSentence.words.length;
-            
-            // Calculate valid indices for second word
-            const secondParagraphIndex = secondPos[0] % parsedContent.paragraphs.length;
-            const secondParagraph = parsedContent.paragraphs[secondParagraphIndex];
-            
-            if (secondParagraph.sentences.length === 0) {
-              return true;
-            }
-            
-            const secondSentenceIndex = secondPos[1] % secondParagraph.sentences.length;
-            const secondSentence = secondParagraph.sentences[secondSentenceIndex];
-            
-            if (secondSentence.words.length === 0) {
-              return true;
-            }
-            
-            const secondWordIndex = secondPos[2] % secondSentence.words.length;
-            
-            // Highlight first word
-            highlightManager.highlightWord(firstParagraphIndex, firstSentenceIndex, firstWordIndex);
-            
-            // Highlight second word
-            highlightManager.highlightWord(secondParagraphIndex, secondSentenceIndex, secondWordIndex);
-            
-            // Count highlighted words - should still be exactly one
-            const highlightedWords = document.querySelectorAll(`.${WORD_HIGHLIGHT_CLASS}`);
-            
-            return highlightedWords.length === 1;
-          }
-        ),
-        { numRuns: 100 }
-      );
-    });
+    highlightManager.highlightWord(0, 0, 0);
+    highlightManager.highlightWord(0, 1, 1);
 
-    it('should clear all word highlights when clearHighlights is called', () => {
-      fc.assert(
-        fc.property(
-          fc.array(validParagraphTextArbitrary, { minLength: 1, maxLength: 3 }),
-          fc.nat({ max: 2 }),
-          fc.nat({ max: 3 }),
-          fc.nat({ max: 9 }),
-          (paragraphTexts, paragraphIndexRaw, sentenceIndexRaw, wordIndexRaw) => {
-            const { document, parsedContent, highlightManager } = setupTestEnvironment(paragraphTexts);
-            
-            if (parsedContent.paragraphs.length === 0) {
-              return true;
-            }
-            
-            const paragraphIndex = paragraphIndexRaw % parsedContent.paragraphs.length;
-            const paragraph = parsedContent.paragraphs[paragraphIndex];
-            
-            if (paragraph.sentences.length === 0) {
-              return true;
-            }
-            
-            const sentenceIndex = sentenceIndexRaw % paragraph.sentences.length;
-            const sentence = paragraph.sentences[sentenceIndex];
-            
-            if (sentence.words.length === 0) {
-              return true;
-            }
-            
-            const wordIndex = wordIndexRaw % sentence.words.length;
-            
-            // Highlight a word
-            highlightManager.highlightWord(paragraphIndex, sentenceIndex, wordIndex);
-            
-            // Clear highlights
-            highlightManager.clearHighlights();
-            
-            // Should have no highlighted words
-            const highlightedWords = document.querySelectorAll(`.${WORD_HIGHLIGHT_CLASS}`);
-            
-            return highlightedWords.length === 0;
-          }
-        ),
-        { numRuns: 100 }
-      );
-    });
-
-    it('should also update sentence highlight when highlighting a word in a different sentence', () => {
-      fc.assert(
-        fc.property(
-          // Need at least 2 sentences to test cross-sentence highlighting
-          fc.array(multipleSentencesArbitrary, { minLength: 1, maxLength: 2 }),
-          fc.nat({ max: 1 }),
-          fc.nat({ max: 3 }),
-          fc.nat({ max: 5 }),
-          (paragraphTexts, paragraphIndexRaw, sentenceIndexRaw, wordIndexRaw) => {
-            const { document, parsedContent, highlightManager } = setupTestEnvironment(paragraphTexts);
-            
-            if (parsedContent.paragraphs.length === 0) {
-              return true;
-            }
-            
-            const paragraphIndex = paragraphIndexRaw % parsedContent.paragraphs.length;
-            const paragraph = parsedContent.paragraphs[paragraphIndex];
-            
-            if (paragraph.sentences.length === 0) {
-              return true;
-            }
-            
-            const sentenceIndex = sentenceIndexRaw % paragraph.sentences.length;
-            const sentence = paragraph.sentences[sentenceIndex];
-            
-            if (sentence.words.length === 0) {
-              return true;
-            }
-            
-            const wordIndex = wordIndexRaw % sentence.words.length;
-            
-            // Highlight a word (which should also highlight its sentence)
-            highlightManager.highlightWord(paragraphIndex, sentenceIndex, wordIndex);
-            
-            // Should have exactly one highlighted sentence
-            const highlightedSentences = document.querySelectorAll(`.${SENTENCE_HIGHLIGHT_CLASS}`);
-            
-            // Should have exactly one highlighted word
-            const highlightedWords = document.querySelectorAll(`.${WORD_HIGHLIGHT_CLASS}`);
-            
-            return highlightedSentences.length === 1 && highlightedWords.length === 1;
-          }
-        ),
-        { numRuns: 100 }
-      );
-    });
+    expect(highlighted(WORD_HIGHLIGHT_NAME)).toEqual(['four.']);
+    expect(highlighted(SENTENCE_HIGHLIGHT_NAME)).toEqual(['Three four.']);
   });
 
-  describe('Highlight Manager State', () => {
-    
-    it('should track current highlight state correctly', () => {
-      fc.assert(
-        fc.property(
-          fc.array(validParagraphTextArbitrary, { minLength: 1, maxLength: 3 }),
-          fc.nat({ max: 2 }),
-          fc.nat({ max: 3 }),
-          fc.nat({ max: 9 }),
-          (paragraphTexts, paragraphIndexRaw, sentenceIndexRaw, wordIndexRaw) => {
-            const { parsedContent, highlightManager } = setupTestEnvironment(paragraphTexts);
-            
-            if (parsedContent.paragraphs.length === 0) {
-              return true;
-            }
-            
-            const paragraphIndex = paragraphIndexRaw % parsedContent.paragraphs.length;
-            const paragraph = parsedContent.paragraphs[paragraphIndex];
-            
-            if (paragraph.sentences.length === 0) {
-              return true;
-            }
-            
-            const sentenceIndex = sentenceIndexRaw % paragraph.sentences.length;
-            const sentence = paragraph.sentences[sentenceIndex];
-            
-            if (sentence.words.length === 0) {
-              return true;
-            }
-            
-            const wordIndex = wordIndexRaw % sentence.words.length;
-            
-            // Highlight a word
-            highlightManager.highlightWord(paragraphIndex, sentenceIndex, wordIndex);
-            
-            // Get current state
-            const state = highlightManager.getCurrentState();
-            
-            // State should match what we highlighted
-            return state.paragraphIndex === paragraphIndex &&
-                   state.sentenceIndex === sentenceIndex &&
-                   state.wordIndex === wordIndex;
-          }
-        ),
-        { numRuns: 100 }
-      );
-    });
+  it('highlights a word split across text nodes', () => {
+    const { highlightManager } = setup('<p>foo<i>bar</i> baz</p>');
 
-    it('should reset state after clearHighlights', () => {
-      fc.assert(
-        fc.property(
-          fc.array(validParagraphTextArbitrary, { minLength: 1, maxLength: 2 }),
-          fc.nat({ max: 1 }),
-          fc.nat({ max: 2 }),
-          fc.nat({ max: 5 }),
-          (paragraphTexts, paragraphIndexRaw, sentenceIndexRaw, wordIndexRaw) => {
-            const { parsedContent, highlightManager } = setupTestEnvironment(paragraphTexts);
-            
-            if (parsedContent.paragraphs.length === 0) {
-              return true;
-            }
-            
-            const paragraphIndex = paragraphIndexRaw % parsedContent.paragraphs.length;
-            const paragraph = parsedContent.paragraphs[paragraphIndex];
-            
-            if (paragraph.sentences.length === 0) {
-              return true;
-            }
-            
-            const sentenceIndex = sentenceIndexRaw % paragraph.sentences.length;
-            const sentence = paragraph.sentences[sentenceIndex];
-            
-            if (sentence.words.length === 0) {
-              return true;
-            }
-            
-            const wordIndex = wordIndexRaw % sentence.words.length;
-            
-            // Highlight a word
-            highlightManager.highlightWord(paragraphIndex, sentenceIndex, wordIndex);
-            
-            // Clear highlights
-            highlightManager.clearHighlights();
-            
-            // Get current state
-            const state = highlightManager.getCurrentState();
-            
-            // State should be reset
-            return state.paragraphIndex === -1 &&
-                   state.sentenceIndex === -1 &&
-                   state.wordIndex === -1;
-          }
-        ),
-        { numRuns: 100 }
-      );
-    });
+    highlightManager.highlightWord(0, 0, 0);
+
+    expect(highlighted(WORD_HIGHLIGHT_NAME)).toEqual(['foobar']);
+  });
+
+  it('skips aria-hidden text and collapses whitespace', () => {
+    const { highlightManager } = setup('<p>  Read\n  <span aria-hidden="true">skip</span>this   now. </p>');
+
+    highlightManager.highlightWord(0, 0, 2);
+
+    expect(highlighted(WORD_HIGHLIGHT_NAME)).toEqual(['now.']);
+  });
+
+  it('clears highlights and resets state', () => {
+    const { document, highlightManager } = setup('<p>One two.</p>');
+    const before = document.body.innerHTML;
+
+    highlightManager.highlightWord(0, 0, 1);
+    highlightManager.clearHighlights();
+
+    expect(CSS.highlights.size).toBe(0);
+    expect(highlightManager.getCurrentState()).toEqual({ paragraphIndex: -1, sentenceIndex: -1, wordIndex: -1 });
+    expect(document.body.innerHTML).toBe(before);
+  });
+
+  it('does nothing when the browser has no Highlight API', () => {
+    const { document, highlightManager } = setup('<p>One two.</p>');
+    delete global.CSS;
+    const before = document.body.innerHTML;
+
+    highlightManager.highlightWord(0, 0, 1);
+
+    expect(highlightManager.getCurrentState()).toEqual({ paragraphIndex: 0, sentenceIndex: 0, wordIndex: 1 });
+    expect(document.body.innerHTML).toBe(before);
+  });
+
+  it('every word range covers exactly that word', () => {
+    const word = fc.stringOf(fc.constantFrom(...'abcXYZ019'), { minLength: 1, maxLength: 8 });
+    const sentence = fc.array(word, { minLength: 1, maxLength: 6 }).map(ws => ws.join(' ') + '.');
+    fc.assert(
+      fc.property(fc.array(sentence, { minLength: 1, maxLength: 4 }), fc.boolean(), (sentences, wrapFirst) => {
+        const text = sentences.join(' ');
+        const html = wrapFirst
+          ? `<p><em>${escapeHtml(text.slice(0, 3))}</em>${escapeHtml(text.slice(3))}</p>`
+          : `<p>${escapeHtml(text)}</p>`;
+        const { parsedContent, highlightManager } = setup(html);
+        parsedContent.paragraphs[0].sentences.forEach((s, sIdx) => {
+          s.words.forEach((w, wIdx) => {
+            highlightManager.highlightWord(0, sIdx, wIdx);
+            expect(highlighted(WORD_HIGHLIGHT_NAME)).toEqual([w.text]);
+          });
+        });
+      }),
+      { numRuns: 50 }
+    );
+  });
+
+  it('maps an audio timestamp to the spoken word', () => {
+    const { highlightManager } = setup('<p>Alpha beta.</p>');
+    const characters = [...'Alpha beta.'];
+    const alignment = {
+      characters,
+      character_start_times_seconds: characters.map((_, i) => i * 0.1),
+      character_end_times_seconds: characters.map((_, i) => (i + 1) * 0.1)
+    };
+
+    highlightManager.updateFromTimestamp(0.75, alignment, 0);
+
+    expect(highlighted(WORD_HIGHLIGHT_NAME)).toEqual(['beta.']);
   });
 });

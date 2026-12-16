@@ -2,31 +2,6 @@
 // Extracts and prepares text content for TTS and highlighting
 
 /**
- * CSS class prefix for wrapped word spans
- */
-const WORD_SPAN_CLASS = 'elevenlabs-word';
-
-/**
- * Data attribute for word index
- */
-const WORD_INDEX_ATTR = 'data-word-index';
-
-/**
- * Data attribute for sentence index
- */
-const SENTENCE_INDEX_ATTR = 'data-sentence-index';
-
-/**
- * Data attribute for paragraph index
- */
-const PARAGRAPH_INDEX_ATTR = 'data-paragraph-index';
-
-/**
- * Marker attribute to identify processed paragraphs
- */
-const PROCESSED_ATTR = 'data-elevenlabs-processed';
-
-/**
  * Parsed content structure
  * @typedef {Object} ParsedContent
  * @property {Paragraph[]} paragraphs - Array of parsed paragraphs
@@ -36,8 +11,9 @@ const PROCESSED_ATTR = 'data-elevenlabs-processed';
  * Paragraph structure
  * @typedef {Object} Paragraph
  * @property {HTMLElement} element - The paragraph DOM element
+ * @property {Range} range - The live range of page text this paragraph reads
+ * @property {string} text - Normalized text the sentence offsets refer to
  * @property {Sentence[]} sentences - Array of sentences in the paragraph
- * @property {string} originalHTML - Original HTML content for restoration
  */
 
 /**
@@ -53,7 +29,6 @@ const PROCESSED_ATTR = 'data-elevenlabs-processed';
  * Word structure
  * @typedef {Object} Word
  * @property {string} text - The word text
- * @property {HTMLSpanElement|null} spanElement - The span element wrapping the word
  * @property {number} charStartIndex - Character start index in sentence
  * @property {number} charEndIndex - Character end index in sentence
  */
@@ -86,16 +61,16 @@ function splitIntoSentences(text) {
   if (!text || typeof text !== 'string') {
     return [];
   }
-  
+
   // Match sentences ending with . ! ? followed by space or end of string
   // Also handles abbreviations and decimal numbers somewhat
   const sentenceRegex = /[^.!?]*[.!?]+(?:\s|$)|[^.!?]+$/g;
   const matches = text.match(sentenceRegex);
-  
+
   if (!matches) {
     return text.trim() ? [text.trim()] : [];
   }
-  
+
   return matches
     .map(s => s.trim())
     .filter(s => s.length > 0);
@@ -110,7 +85,7 @@ function splitIntoWords(text) {
   if (!text || typeof text !== 'string') {
     return [];
   }
-  
+
   // Split on whitespace, keeping punctuation attached to words
   return text.split(/\s+/).filter(w => w.length > 0);
 }
@@ -124,7 +99,7 @@ function shouldExcludeElement(element) {
   if (!element || !element.tagName) {
     return true;
   }
-  
+
   // Check if element matches any excluded selector
   for (const selector of EXCLUDED_SELECTORS) {
     try {
@@ -135,8 +110,100 @@ function shouldExcludeElement(element) {
       // Invalid selector, skip
     }
   }
-  
+
   return false;
+}
+
+/**
+ * Text that should not be read aloud: KaTeX visual duplicates, icons,
+ * screen-reader-only text, and Gemini footnote markers
+ */
+const HIDDEN_SELECTOR = [
+  '[aria-hidden="true"]',
+  '.cdk-visually-hidden',
+  '.sr-only',
+  '.visually-hidden',
+  'sup.superscript'
+].join(', ');
+
+const TEXT_NODE = 3;
+const SHOW_TEXT = 4;
+
+/**
+ * Creates a live range covering all content of an element
+ * @param {HTMLElement} element
+ * @returns {Range}
+ */
+function rangeForElement(element) {
+  const range = element.ownerDocument.createRange();
+  range.selectNodeContents(element);
+  return range;
+}
+
+/**
+ * Reads the text inside a range, collapsing whitespace, and records where
+ * each character of that text lives in the DOM. Highlighting uses the
+ * positions to build ranges without modifying the page.
+ * @param {Range} range
+ * @returns {{text: string, positions: Array<{node: Text, offset: number}>}}
+ */
+function buildTextIndex(range) {
+  const root = range.commonAncestorContainer;
+  const nodes = [];
+  if (root.nodeType === TEXT_NODE) {
+    nodes.push(root);
+  } else {
+    const walker = root.ownerDocument.createTreeWalker(root, SHOW_TEXT);
+    while (walker.nextNode()) nodes.push(walker.currentNode);
+  }
+
+  const chars = [];
+  const positions = [];
+  let pendingSpace = null;
+
+  for (const node of nodes) {
+    if (!range.intersectsNode(node)) continue;
+    const hidden = node.parentElement && node.parentElement.closest(HIDDEN_SELECTOR);
+    if (hidden && root.contains(hidden)) continue;
+
+    const start = node === range.startContainer ? range.startOffset : 0;
+    const end = node === range.endContainer ? range.endOffset : node.data.length;
+    for (let i = start; i < end; i++) {
+      const ch = node.data[i];
+      if (/\s/.test(ch)) {
+        if (chars.length > 0 && !pendingSpace) pendingSpace = { node, offset: i };
+        continue;
+      }
+      if (pendingSpace) {
+        chars.push(' ');
+        positions.push(pendingSpace);
+        pendingSpace = null;
+      }
+      chars.push(ch);
+      positions.push({ node, offset: i });
+    }
+  }
+
+  return { text: chars.join(''), positions };
+}
+
+/**
+ * Builds a DOM range for characters [start, end) of an indexed text
+ * @param {{positions: Array<{node: Text, offset: number}>}} index
+ * @param {number} start
+ * @param {number} end
+ * @returns {Range|null}
+ */
+function rangeFromIndex(index, start, end) {
+  if (start < 0 || end > index.positions.length || start >= end) {
+    return null;
+  }
+  const first = index.positions[start];
+  const last = index.positions[end - 1];
+  const range = first.node.ownerDocument.createRange();
+  range.setStart(first.node, first.offset);
+  range.setEnd(last.node, last.offset + 1);
+  return range;
 }
 
 /**
@@ -149,32 +216,7 @@ function getTextContent(element) {
   if (!element) {
     return '';
   }
-  
-  // Clone the element to avoid modifying the original DOM
-  const clone = element.cloneNode(true);
-  
-  // Remove elements that should not be read aloud:
-  // - aria-hidden="true" (KaTeX math visual duplicates, icons, etc.)
-  // - .cdk-visually-hidden (Angular CDK screen reader only text)
-  // - .sr-only, .visually-hidden (common screen reader only classes)
-  const hiddenSelectors = [
-    '[aria-hidden="true"]',
-    '.cdk-visually-hidden',
-    '.sr-only',
-    '.visually-hidden',
-    'sup.superscript' // Footnote markers in Gemini
-  ];
-  
-  for (const selector of hiddenSelectors) {
-    const hiddenElements = clone.querySelectorAll(selector);
-    for (const hidden of hiddenElements) {
-      hidden.remove();
-    }
-  }
-  
-  const text = clone.textContent || '';
-  // Normalize whitespace
-  return text.replace(/\s+/g, ' ').trim();
+  return buildTextIndex(rangeForElement(element)).text;
 }
 
 /**
@@ -194,7 +236,8 @@ function parsePageContent(doc = document) {
       continue;
     }
 
-    const text = getTextContent(element);
+    const range = rangeForElement(element);
+    const { text } = buildTextIndex(range);
 
     // Skip empty paragraphs
     if (!text) {
@@ -203,8 +246,9 @@ function parsePageContent(doc = document) {
 
     paragraphs.push({
       element,
-      sentences: parseSentences(text),
-      originalHTML: element.innerHTML
+      range,
+      text,
+      sentences: parseSentences(text)
     });
   }
 
@@ -220,23 +264,23 @@ function parseSentences(text) {
   const sentenceTexts = splitIntoSentences(text);
   const sentences = [];
   let charIndex = 0;
-  
+
   for (const sentenceText of sentenceTexts) {
     const startIndex = text.indexOf(sentenceText, charIndex);
     const endIndex = startIndex + sentenceText.length;
-    
+
     const words = parseWords(sentenceText);
-    
+
     sentences.push({
       text: sentenceText,
       words,
       startIndex: startIndex >= 0 ? startIndex : charIndex,
       endIndex: startIndex >= 0 ? endIndex : charIndex + sentenceText.length
     });
-    
+
     charIndex = endIndex;
   }
-  
+
   return sentences;
 }
 
@@ -249,87 +293,21 @@ function parseWords(text) {
   const wordTexts = splitIntoWords(text);
   const words = [];
   let charIndex = 0;
-  
+
   for (const wordText of wordTexts) {
     const startIndex = text.indexOf(wordText, charIndex);
     const endIndex = startIndex + wordText.length;
-    
+
     words.push({
       text: wordText,
-      spanElement: null,
       charStartIndex: startIndex >= 0 ? startIndex : charIndex,
       charEndIndex: startIndex >= 0 ? endIndex : charIndex + wordText.length
     });
-    
+
     charIndex = endIndex;
   }
-  
-  return words;
-}
 
-/**
- * Wraps words in a paragraph element with span elements for highlighting
- * @param {HTMLElement} element - Paragraph element to process
- * @param {number} paragraphIndex - Index of the paragraph
- * @param {Sentence[]} sentences - Parsed sentences for the paragraph
- * @returns {Word[]} Array of words with their span elements
- */
-function wrapWordsInSpans(element, paragraphIndex, sentences) {
-  if (!element || !sentences || sentences.length === 0) {
-    return [];
-  }
-  
-  // Mark as processed
-  element.setAttribute(PROCESSED_ATTR, 'true');
-  element.setAttribute(PARAGRAPH_INDEX_ATTR, String(paragraphIndex));
-  
-  const allWords = [];
-  let html = '';
-  
-  for (let sentenceIndex = 0; sentenceIndex < sentences.length; sentenceIndex++) {
-    const sentence = sentences[sentenceIndex];
-    
-    // Wrap sentence in a span
-    html += `<span class="elevenlabs-sentence" ${SENTENCE_INDEX_ATTR}="${sentenceIndex}">`;
-    
-    for (let wordIndex = 0; wordIndex < sentence.words.length; wordIndex++) {
-      const word = sentence.words[wordIndex];
-      
-      // Add space before word (except first word)
-      if (wordIndex > 0) {
-        html += ' ';
-      }
-      
-      // Wrap word in a span
-      const wordId = `elevenlabs-word-${paragraphIndex}-${sentenceIndex}-${wordIndex}`;
-      html += `<span class="${WORD_SPAN_CLASS}" id="${wordId}" ${WORD_INDEX_ATTR}="${wordIndex}" ${SENTENCE_INDEX_ATTR}="${sentenceIndex}" ${PARAGRAPH_INDEX_ATTR}="${paragraphIndex}">${escapeHtml(word.text)}</span>`;
-      
-      allWords.push(word);
-    }
-    
-    html += '</span>';
-    
-    // Add space between sentences
-    if (sentenceIndex < sentences.length - 1) {
-      html += ' ';
-    }
-  }
-  
-  // Replace element content
-  element.innerHTML = html;
-  
-  // Update word references to actual span elements
-  for (let sentenceIndex = 0; sentenceIndex < sentences.length; sentenceIndex++) {
-    const sentence = sentences[sentenceIndex];
-    
-    for (let wordIndex = 0; wordIndex < sentence.words.length; wordIndex++) {
-      const wordId = `elevenlabs-word-${paragraphIndex}-${sentenceIndex}-${wordIndex}`;
-      const spanElement = element.querySelector(`#${wordId}`);
-      sentence.words[wordIndex].spanElement = spanElement;
-    }
-  }
-  
-  return allWords;
+  return words;
 }
 
 /**
@@ -353,47 +331,6 @@ function escapeHtml(text) {
 }
 
 /**
- * Restores original content of a paragraph
- * @param {Paragraph} paragraph - Paragraph to restore
- */
-function restoreOriginalContent(paragraph) {
-  if (!paragraph || !paragraph.element || !paragraph.originalHTML) {
-    return;
-  }
-
-  // Only touch paragraphs that were actually wrapped — rewriting untouched
-  // ones would needlessly mutate the page (and confuse SPA frameworks)
-  if (!paragraph.element.hasAttribute(PROCESSED_ATTR)) {
-    return;
-  }
-
-  paragraph.element.innerHTML = paragraph.originalHTML;
-  paragraph.element.removeAttribute(PROCESSED_ATTR);
-  paragraph.element.removeAttribute(PARAGRAPH_INDEX_ATTR);
-  
-  // Clear span references
-  for (const sentence of paragraph.sentences) {
-    for (const word of sentence.words) {
-      word.spanElement = null;
-    }
-  }
-}
-
-/**
- * Restores all paragraphs to their original content
- * @param {ParsedContent} parsedContent - Parsed content to restore
- */
-function restoreAllContent(parsedContent) {
-  if (!parsedContent || !parsedContent.paragraphs) {
-    return;
-  }
-  
-  for (const paragraph of parsedContent.paragraphs) {
-    restoreOriginalContent(paragraph);
-  }
-}
-
-/**
  * Gets the full text of all paragraphs for TTS
  * @param {ParsedContent} parsedContent - Parsed content
  * @returns {string} Full text content
@@ -402,7 +339,7 @@ function getFullText(parsedContent) {
   if (!parsedContent || !parsedContent.paragraphs) {
     return '';
   }
-  
+
   return parsedContent.paragraphs
     .map(p => p.sentences.map(s => s.text).join(' '))
     .join('\n\n');
@@ -417,25 +354,20 @@ function getParagraphText(paragraph) {
   if (!paragraph || !paragraph.sentences) {
     return '';
   }
-  
+
   return paragraph.sentences.map(s => s.text).join(' ');
 }
 
 // Export for use in other modules
 export {
   parsePageContent,
-  wrapWordsInSpans,
-  restoreOriginalContent,
-  restoreAllContent,
+  buildTextIndex,
+  rangeFromIndex,
+  rangeForElement,
   getFullText,
   getParagraphText,
   splitIntoSentences,
   splitIntoWords,
   getTextContent,
-  escapeHtml,
-  WORD_SPAN_CLASS,
-  WORD_INDEX_ATTR,
-  SENTENCE_INDEX_ATTR,
-  PARAGRAPH_INDEX_ATTR,
-  PROCESSED_ATTR
+  escapeHtml
 };

@@ -1,25 +1,34 @@
 // ElevenPage Reader - Highlight Manager
-// Manages visual highlighting synchronized with audio playback
+// Manages visual highlighting synchronized with audio playback.
+// Highlights are CSS Custom Highlight API ranges: the page DOM is never
+// modified, so editors such as ProseMirror never see a change to save.
 
-import {
-  WORD_SPAN_CLASS,
-  WORD_INDEX_ATTR,
-  SENTENCE_INDEX_ATTR,
-  PARAGRAPH_INDEX_ATTR,
-  PROCESSED_ATTR,
-  wrapWordsInSpans,
-  restoreOriginalContent
-} from './text-parser.js';
+import { buildTextIndex, rangeFromIndex, rangeForElement } from './text-parser.js';
 
 /**
- * CSS class for sentence highlight
+ * Highlight registry name for the sentence being read (styled with ::highlight())
  */
-const SENTENCE_HIGHLIGHT_CLASS = 'elevenlabs-sentence-highlight';
+const SENTENCE_HIGHLIGHT_NAME = 'elevenlabs-sentence';
 
 /**
- * CSS class for word highlight
+ * Highlight registry name for the word being spoken
  */
-const WORD_HIGHLIGHT_CLASS = 'elevenlabs-word-highlight';
+const WORD_HIGHLIGHT_NAME = 'elevenlabs-word';
+
+function setHighlight(name, range) {
+  const registry = globalThis.CSS && globalThis.CSS.highlights;
+  if (!registry || typeof globalThis.Highlight !== 'function') return;
+  if (range) {
+    registry.set(name, new globalThis.Highlight(range));
+  } else {
+    registry.delete(name);
+  }
+}
+
+function deleteHighlight(name) {
+  const registry = globalThis.CSS && globalThis.CSS.highlights;
+  if (registry) registry.delete(name);
+}
 
 /**
  * Highlight Manager class
@@ -29,29 +38,19 @@ class HighlightManager {
   constructor() {
     /** @type {ParsedContent|null} */
     this.parsedContent = null;
-    
-    /** @type {HTMLElement|null} */
-    this.currentSentenceElement = null;
-    
-    /** @type {HTMLElement|null} */
-    this.currentWordElement = null;
-    
+
     /** @type {number} */
     this.currentParagraphIndex = -1;
-    
+
     /** @type {number} */
     this.currentSentenceIndex = -1;
-    
+
     /** @type {number} */
     this.currentWordIndex = -1;
 
-    /**
-     * Paragraph this manager has lazily wrapped in word spans, or -1.
-     * Only the paragraph being read is ever wrapped, so the rest of the
-     * page's DOM stays untouched.
-     * @type {number}
-     */
-    this.wrappedParagraphIndex = -1;
+    /** Text index of the paragraph being read, rebuilt when the DOM changes */
+    this.textIndex = null;
+    this.textIndexParagraph = -1;
   }
 
   /**
@@ -60,6 +59,8 @@ class HighlightManager {
    */
   setParsedContent(parsedContent) {
     this.parsedContent = parsedContent;
+    this.textIndex = null;
+    this.textIndexParagraph = -1;
   }
 
   /**
@@ -68,25 +69,15 @@ class HighlightManager {
    * @param {number} sentenceIndex - Index of the sentence within the paragraph
    */
   highlightSentence(paragraphIndex, sentenceIndex) {
-    this._ensureParagraphWrapped(paragraphIndex);
+    const sentence = this._sentence(paragraphIndex, sentenceIndex);
+    if (!sentence) return;
 
-    // Remove previous sentence highlight
-    if (this.currentSentenceElement) {
-      this.currentSentenceElement.classList.remove(SENTENCE_HIGHLIGHT_CLASS);
-    }
+    const range = this._range(paragraphIndex, sentence.startIndex, sentence.endIndex);
+    setHighlight(SENTENCE_HIGHLIGHT_NAME, range);
+    this.currentParagraphIndex = paragraphIndex;
+    this.currentSentenceIndex = sentenceIndex;
 
-    // Find the sentence element
-    const sentenceElement = this._findSentenceElement(paragraphIndex, sentenceIndex);
-    
-    if (sentenceElement) {
-      sentenceElement.classList.add(SENTENCE_HIGHLIGHT_CLASS);
-      this.currentSentenceElement = sentenceElement;
-      this.currentParagraphIndex = paragraphIndex;
-      this.currentSentenceIndex = sentenceIndex;
-      
-      // Scroll sentence into view if needed
-      this._scrollIntoViewIfNeeded(sentenceElement);
-    }
+    if (range) this._scrollIntoViewIfNeeded(range);
   }
 
   /**
@@ -96,91 +87,28 @@ class HighlightManager {
    * @param {number} wordIndex - Index of the word within the sentence
    */
   highlightWord(paragraphIndex, sentenceIndex, wordIndex) {
-    this._ensureParagraphWrapped(paragraphIndex);
+    const sentence = this._sentence(paragraphIndex, sentenceIndex);
+    const word = sentence && sentence.words[wordIndex];
+    if (!word) return;
 
-    // Remove previous word highlight
-    if (this.currentWordElement) {
-      this.currentWordElement.classList.remove(WORD_HIGHLIGHT_CLASS);
-    }
+    const start = sentence.startIndex + word.charStartIndex;
+    setHighlight(WORD_HIGHLIGHT_NAME, this._range(paragraphIndex, start, start + word.text.length));
+    this.currentWordIndex = wordIndex;
 
-    // Find the word element
-    const wordElement = this._findWordElement(paragraphIndex, sentenceIndex, wordIndex);
-    
-    if (wordElement) {
-      wordElement.classList.add(WORD_HIGHLIGHT_CLASS);
-      this.currentWordElement = wordElement;
-      this.currentWordIndex = wordIndex;
-      
-      // Also update sentence highlight if needed
-      if (paragraphIndex !== this.currentParagraphIndex || 
-          sentenceIndex !== this.currentSentenceIndex) {
-        this.highlightSentence(paragraphIndex, sentenceIndex);
-      }
+    if (paragraphIndex !== this.currentParagraphIndex ||
+        sentenceIndex !== this.currentSentenceIndex) {
+      this.highlightSentence(paragraphIndex, sentenceIndex);
     }
   }
 
   /**
-   * Lazily wraps a paragraph in word spans just before it is highlighted,
-   * restoring the previously wrapped paragraph so at most one paragraph's
-   * DOM is modified at any time.
-   * @param {number} paragraphIndex - Paragraph about to be highlighted
-   * @private
-   */
-  _ensureParagraphWrapped(paragraphIndex) {
-    if (!this.parsedContent) return;
-
-    const paragraph = this.parsedContent.paragraphs[paragraphIndex];
-    if (!paragraph || !paragraph.element) return;
-
-    // Already wrapped (either by us or by the caller upfront)
-    if (paragraph.element.hasAttribute(PROCESSED_ATTR)) return;
-
-    if (this.wrappedParagraphIndex >= 0 &&
-        this.wrappedParagraphIndex !== paragraphIndex) {
-      const previous = this.parsedContent.paragraphs[this.wrappedParagraphIndex];
-      if (previous) {
-        restoreOriginalContent(previous);
-      }
-    }
-
-    wrapWordsInSpans(paragraph.element, paragraphIndex, paragraph.sentences);
-    this.wrappedParagraphIndex = paragraphIndex;
-  }
-
-  /**
-   * Clears all highlights from the page and restores any paragraph this
-   * manager wrapped, returning the page DOM to its original state
+   * Clears all highlights from the page
    */
   clearHighlights() {
-    // Restore the lazily wrapped paragraph before clearing element refs
-    if (this.wrappedParagraphIndex >= 0 && this.parsedContent) {
-      const wrapped = this.parsedContent.paragraphs[this.wrappedParagraphIndex];
-      if (wrapped) {
-        restoreOriginalContent(wrapped);
-      }
-      this.wrappedParagraphIndex = -1;
-    }
-
-    // Remove sentence highlight
-    if (this.currentSentenceElement) {
-      this.currentSentenceElement.classList.remove(SENTENCE_HIGHLIGHT_CLASS);
-      this.currentSentenceElement = null;
-    }
-
-    // Remove word highlight
-    if (this.currentWordElement) {
-      this.currentWordElement.classList.remove(WORD_HIGHLIGHT_CLASS);
-      this.currentWordElement = null;
-    }
-
-    // Also clear any stray highlights (in case of state mismatch)
-    const allSentenceHighlights = document.querySelectorAll(`.${SENTENCE_HIGHLIGHT_CLASS}`);
-    allSentenceHighlights.forEach(el => el.classList.remove(SENTENCE_HIGHLIGHT_CLASS));
-
-    const allWordHighlights = document.querySelectorAll(`.${WORD_HIGHLIGHT_CLASS}`);
-    allWordHighlights.forEach(el => el.classList.remove(WORD_HIGHLIGHT_CLASS));
-
-    // Reset indices
+    deleteHighlight(SENTENCE_HIGHLIGHT_NAME);
+    deleteHighlight(WORD_HIGHLIGHT_NAME);
+    this.textIndex = null;
+    this.textIndexParagraph = -1;
     this.currentParagraphIndex = -1;
     this.currentSentenceIndex = -1;
     this.currentWordIndex = -1;
@@ -198,7 +126,7 @@ class HighlightManager {
     }
 
     const position = this._findPositionFromTimestamp(currentTime, alignmentData, paragraphOffset);
-    
+
     if (position) {
       this.highlightWord(position.paragraphIndex, position.sentenceIndex, position.wordIndex);
     }
@@ -213,21 +141,21 @@ class HighlightManager {
    * @private
    */
   _findPositionFromTimestamp(currentTime, alignmentData, paragraphOffset) {
-    if (!alignmentData || !alignmentData.characters || 
+    if (!alignmentData || !alignmentData.characters ||
         !alignmentData.character_start_times_seconds) {
       return null;
     }
 
     const { characters, character_start_times_seconds, character_end_times_seconds } = alignmentData;
-    
+
     // Find the character index at the current time
     let charIndex = -1;
     for (let i = 0; i < character_start_times_seconds.length; i++) {
       const startTime = character_start_times_seconds[i];
-      const endTime = character_end_times_seconds ? character_end_times_seconds[i] : 
-                      (i + 1 < character_start_times_seconds.length ? 
+      const endTime = character_end_times_seconds ? character_end_times_seconds[i] :
+                      (i + 1 < character_start_times_seconds.length ?
                        character_start_times_seconds[i + 1] : startTime + 0.1);
-      
+
       if (currentTime >= startTime && currentTime < endTime) {
         charIndex = i;
         break;
@@ -262,19 +190,19 @@ class HighlightManager {
 
     // Build the text from characters up to charIndex to find position
     const textUpToChar = characters.slice(0, charIndex + 1).join('');
-    
+
     let globalCharCount = 0;
-    
+
     for (let pIdx = paragraphOffset; pIdx < this.parsedContent.paragraphs.length; pIdx++) {
       const paragraph = this.parsedContent.paragraphs[pIdx];
-      
+
       for (let sIdx = 0; sIdx < paragraph.sentences.length; sIdx++) {
         const sentence = paragraph.sentences[sIdx];
-        
+
         for (let wIdx = 0; wIdx < sentence.words.length; wIdx++) {
           const word = sentence.words[wIdx];
           const wordEnd = globalCharCount + word.text.length;
-          
+
           // Check if charIndex falls within this word
           if (charIndex >= globalCharCount && charIndex < wordEnd) {
             return {
@@ -283,12 +211,12 @@ class HighlightManager {
               wordIndex: wIdx
             };
           }
-          
+
           // Add word length plus space
           globalCharCount = wordEnd + 1;
         }
       }
-      
+
       // Add paragraph separator
       globalCharCount += 1;
     }
@@ -296,61 +224,40 @@ class HighlightManager {
     return null;
   }
 
-  /**
-   * Finds a sentence element by indices
-   * @param {number} paragraphIndex - Paragraph index
-   * @param {number} sentenceIndex - Sentence index
-   * @returns {HTMLElement|null}
-   * @private
-   */
-  _findSentenceElement(paragraphIndex, sentenceIndex) {
-    // Try to find via parsed content first
-    if (this.parsedContent && this.parsedContent.paragraphs[paragraphIndex]) {
-      const paragraph = this.parsedContent.paragraphs[paragraphIndex];
-      const sentenceSpan = paragraph.element.querySelector(
-        `.elevenlabs-sentence[${SENTENCE_INDEX_ATTR}="${sentenceIndex}"]`
-      );
-      if (sentenceSpan) {
-        return sentenceSpan;
-      }
-    }
-
-    // Fallback to DOM query
-    const selector = `[${PARAGRAPH_INDEX_ATTR}="${paragraphIndex}"] .elevenlabs-sentence[${SENTENCE_INDEX_ATTR}="${sentenceIndex}"]`;
-    return document.querySelector(selector);
+  _sentence(paragraphIndex, sentenceIndex) {
+    const paragraph = this.parsedContent && this.parsedContent.paragraphs[paragraphIndex];
+    return (paragraph && paragraph.sentences[sentenceIndex]) || null;
   }
 
   /**
-   * Finds a word element by indices
-   * @param {number} paragraphIndex - Paragraph index
-   * @param {number} sentenceIndex - Sentence index
-   * @param {number} wordIndex - Word index
-   * @returns {HTMLElement|null}
+   * Builds a range for characters [start, end) of a paragraph's text, or
+   * null when the page text no longer matches what was parsed
    * @private
    */
-  _findWordElement(paragraphIndex, sentenceIndex, wordIndex) {
-    // Try to find via parsed content first
-    if (this.parsedContent && 
-        this.parsedContent.paragraphs[paragraphIndex] &&
-        this.parsedContent.paragraphs[paragraphIndex].sentences[sentenceIndex] &&
-        this.parsedContent.paragraphs[paragraphIndex].sentences[sentenceIndex].words[wordIndex]) {
-      const word = this.parsedContent.paragraphs[paragraphIndex].sentences[sentenceIndex].words[wordIndex];
-      if (word.spanElement) {
-        return word.spanElement;
-      }
+  _range(paragraphIndex, start, end) {
+    const paragraph = this.parsedContent.paragraphs[paragraphIndex];
+    const stale = this.textIndexParagraph !== paragraphIndex ||
+      !this.textIndex ||
+      this.textIndex.positions.some(p => !p.node.isConnected);
+    if (stale) {
+      const range = paragraph.range || rangeForElement(paragraph.element);
+      this.textIndex = buildTextIndex(range);
+      this.textIndexParagraph = paragraphIndex;
     }
-
-    // Fallback to DOM query using ID
-    const wordId = `elevenlabs-word-${paragraphIndex}-${sentenceIndex}-${wordIndex}`;
-    return document.getElementById(wordId);
+    if (paragraph.text !== undefined && this.textIndex.text !== paragraph.text) {
+      return null;
+    }
+    return rangeFromIndex(this.textIndex, start, end);
   }
 
   /**
-   * Scrolls an element into view if it's not visible
-   * @param {HTMLElement} element - Element to scroll into view
+   * Scrolls the text of a range into view if it's not visible
+   * @param {Range} range - Range to scroll into view
    * @private
    */
-  _scrollIntoViewIfNeeded(element) {
+  _scrollIntoViewIfNeeded(range) {
+    const container = range.startContainer;
+    const element = container.nodeType === 1 ? container : container.parentElement;
     if (!element) return;
 
     const rect = element.getBoundingClientRect();
@@ -385,6 +292,6 @@ class HighlightManager {
 // Export for use in other modules
 export {
   HighlightManager,
-  SENTENCE_HIGHLIGHT_CLASS,
-  WORD_HIGHLIGHT_CLASS
+  SENTENCE_HIGHLIGHT_NAME,
+  WORD_HIGHLIGHT_NAME
 };
