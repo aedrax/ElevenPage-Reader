@@ -134,6 +134,8 @@ const HIDDEN_SELECTOR = [
 
 const TEXT_NODE = 3;
 const SHOW_TEXT = 4;
+const START_TO_START = 0;
+const END_TO_END = 2;
 
 /**
  * Creates a live range covering all content of an element
@@ -231,35 +233,68 @@ function getTextContent(element) {
  * @returns {ParsedContent} Parsed content with paragraphs
  */
 function parsePageContent(doc = document) {
-  const paragraphs = [];
-
-  // A single pass keeps paragraph indices in document order, which the
-  // auto-continue and skip features rely on for correct reading order
-  const elements = doc.querySelectorAll(BLOCK_SELECTOR);
-
-  for (const element of elements) {
-    // Read only the innermost block so nested blocks are not read twice
-    if (shouldExcludeElement(element) || element.querySelector(BLOCK_SELECTOR)) {
-      continue;
-    }
-
-    const range = rangeForElement(element);
-    const { text } = buildTextIndex(range);
-
-    // Skip empty paragraphs
-    if (!text) {
-      continue;
-    }
-
-    paragraphs.push({
-      element,
-      range,
-      text,
-      sentences: parseSentences(text)
-    });
-  }
+  const paragraphs = innermostBlocks(doc)
+    .filter(element => !shouldExcludeElement(element))
+    .map(element => makeParagraph(element, rangeForElement(element)))
+    .filter(Boolean);
 
   return { paragraphs };
+}
+
+/**
+ * Parses the text inside a range, such as the user's selection, into one
+ * paragraph per block it covers, each clipped to the range
+ * @param {Document} doc
+ * @param {Range} range
+ * @returns {ParsedContent}
+ */
+function parseRange(doc, range) {
+  const blocks = innermostBlocks(doc).filter(element => range.intersectsNode(element));
+
+  if (blocks.length === 0) {
+    const container = range.commonAncestorContainer;
+    const element = container.nodeType === TEXT_NODE ? container.parentElement : container;
+    const paragraph = makeParagraph(element, range.cloneRange());
+    return { paragraphs: paragraph ? [paragraph] : [] };
+  }
+
+  const paragraphs = blocks.map(element => {
+    const clipped = rangeForElement(element);
+    if (range.compareBoundaryPoints(START_TO_START, clipped) > 0) {
+      clipped.setStart(range.startContainer, range.startOffset);
+    }
+    if (range.compareBoundaryPoints(END_TO_END, clipped) < 0) {
+      clipped.setEnd(range.endContainer, range.endOffset);
+    }
+    return makeParagraph(element, clipped);
+  }).filter(Boolean);
+
+  return { paragraphs };
+}
+
+/**
+ * Blocks in document order, skipping any block that contains another so
+ * nested blocks are not read twice. Document order keeps paragraph indices
+ * correct for the auto-continue and skip features.
+ * @param {Document} doc
+ * @returns {HTMLElement[]}
+ */
+function innermostBlocks(doc) {
+  return [...doc.querySelectorAll(BLOCK_SELECTOR)]
+    .filter(element => !element.querySelector(BLOCK_SELECTOR));
+}
+
+/**
+ * @param {HTMLElement} element
+ * @param {Range} range
+ * @returns {Paragraph|null} null when the range holds no readable text
+ */
+function makeParagraph(element, range) {
+  const { text } = buildTextIndex(range);
+  if (!text) {
+    return null;
+  }
+  return { element, range, text, sentences: parseSentences(text) };
 }
 
 /**
@@ -368,6 +403,7 @@ function getParagraphText(paragraph) {
 // Export for use in other modules
 export {
   parsePageContent,
+  parseRange,
   buildTextIndex,
   rangeFromIndex,
   rangeForElement,

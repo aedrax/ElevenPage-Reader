@@ -11,6 +11,7 @@ import { JSDOM } from 'jsdom';
 // Import the text parser module
 import {
   parsePageContent,
+  parseRange,
   splitIntoSentences,
   splitIntoWords,
   getTextContent,
@@ -208,5 +209,40 @@ describe('parsePageContent on editor pages', () => {
     const html = '<div data-node-view-content=""><p>Inside a callout.</p><div data-node-view-content="">Nested line.</div></div>';
 
     expect(parse(html)).toEqual(['Inside a callout.', 'Nested line.']);
+  });
+});
+
+describe('parseRange', () => {
+  function select(bodyHtml, startText, endText) {
+    const doc = new JSDOM(`<!DOCTYPE html><html><body>${bodyHtml}</body></html>`).window.document;
+    const walker = doc.createTreeWalker(doc.body, 4);
+    const nodes = [];
+    while (walker.nextNode()) nodes.push(walker.currentNode);
+    const start = nodes.find(n => n.data.includes(startText));
+    const end = nodes.find(n => n.data.includes(endText));
+    const range = doc.createRange();
+    range.setStart(start, start.data.indexOf(startText));
+    range.setEnd(end, end.data.indexOf(endText) + endText.length);
+    return { doc, range };
+  }
+
+  it('splits a selection into the parts of each block it covers', () => {
+    const { doc, range } = select('<p>One two three.</p><p>Four five.</p>', 'two', 'Four');
+
+    expect(parseRange(doc, range).paragraphs.map(p => p.text)).toEqual(['two three.', 'Four']);
+  });
+
+  it('keeps a selection inside one block as one paragraph', () => {
+    const { doc, range } = select('<div data-node-view-content="">Alpha <b>beta</b> gamma.</div>', 'beta', 'gamma');
+
+    const { paragraphs } = parseRange(doc, range);
+    expect(paragraphs.map(p => p.text)).toEqual(['beta gamma']);
+    expect(paragraphs[0].range.toString()).toBe('beta gamma');
+  });
+
+  it('reads a selection outside any block as one paragraph', () => {
+    const { doc, range } = select('<div><span>Loose words here</span></div>', 'words', 'here');
+
+    expect(parseRange(doc, range).paragraphs.map(p => p.text)).toEqual(['words here']);
   });
 });

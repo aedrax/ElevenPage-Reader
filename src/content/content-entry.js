@@ -1,12 +1,13 @@
 // ElevenPage Reader - Content Script Entry Point
 // This file is bundled by esbuild into dist/content.js
 
-import { parsePageContent } from './text-parser.js';
+import { parsePageContent, parseRange } from './text-parser.js';
 
 import { HighlightManager } from './highlight-manager.js';
 import { injectButtons, removeButtons } from './paragraph-buttons.js';
 import { FloatingPlayer, MessageType, PlaybackStatus } from './floating-player.js';
 import { watchPageChanges, sameParagraphs } from './page-watcher.js';
+import { setupSelectionButton, removeSelectionButton } from './selection-button.js';
 
 const PAGE_SETTLE_MS = 500;
 
@@ -20,7 +21,10 @@ let contentState = {
   highlightManager: null,
   floatingPlayer: null,
   currentPlaybackState: { status: PlaybackStatus.IDLE, speed: 1.0 },
-  stopWatching: null
+  stopWatching: null,
+  // While a selection plays, the page's paragraphs wait here
+  pageContent: null,
+  selectionStarted: false
 };
 
 /**
@@ -148,6 +152,7 @@ async function initialize() {
  * Skipped during playback so paragraph indices stay stable while reading.
  */
 function refreshParagraphs() {
+  if (contentState.pageContent) return;
   if (contentState.currentPlaybackState.status !== PlaybackStatus.IDLE) return;
   const parsed = parsePageContent(document);
   if (sameParagraphs(parsed, contentState.parsedContent)) return;
@@ -159,6 +164,54 @@ function refreshParagraphs() {
   sendMessage({
     type: MessageType.SET_TOTAL_PARAGRAPHS,
     payload: { totalParagraphs: parsed.paragraphs.length }
+  });
+}
+
+/**
+ * Plays only the selected text. Its paragraphs replace the page's until
+ * playback returns to idle, so auto-continue stops at the selection's end.
+ * @param {Range} range
+ */
+async function playRange(range) {
+  const selection = parseRange(document, range);
+  if (selection.paragraphs.length === 0) return;
+
+  if (!contentState.highlightManager) {
+    contentState.highlightManager = new HighlightManager();
+  }
+  if (!contentState.floatingPlayer) {
+    contentState.floatingPlayer = new FloatingPlayer();
+  }
+  contentState.floatingPlayer.show();
+
+  if (!contentState.pageContent) {
+    contentState.pageContent = contentState.parsedContent || { paragraphs: [] };
+  }
+  contentState.selectionStarted = false;
+  contentState.parsedContent = selection;
+  contentState.highlightManager.setParsedContent(selection);
+  removeButtons();
+
+  await sendMessage({
+    type: MessageType.SET_TOTAL_PARAGRAPHS,
+    payload: { totalParagraphs: selection.paragraphs.length }
+  });
+  await sendMessage({
+    type: MessageType.JUMP_TO_PARAGRAPH,
+    payload: { paragraphIndex: 0, text: selection.paragraphs[0].text }
+  });
+}
+
+function restorePageContent() {
+  const page = contentState.pageContent;
+  contentState.pageContent = null;
+  contentState.selectionStarted = false;
+  contentState.parsedContent = page;
+  contentState.highlightManager.setParsedContent(page);
+  injectButtons(page.paragraphs);
+  sendMessage({
+    type: MessageType.SET_TOTAL_PARAGRAPHS,
+    payload: { totalParagraphs: page.paragraphs.length }
   });
 }
 
@@ -182,6 +235,7 @@ function cleanup() {
 
   // Remove paragraph buttons
   removeButtons();
+  removeSelectionButton();
 
   // Destroy floating player
   if (contentState.floatingPlayer) {
@@ -190,6 +244,8 @@ function cleanup() {
   }
 
   contentState.parsedContent = null;
+  contentState.pageContent = null;
+  contentState.selectionStarted = false;
 
   // Reset state
   contentState.initialized = false;
@@ -255,6 +311,16 @@ function handlePlaybackStateChange(message) {
   // Clear highlights when playback stops
   if (playbackState.status === PlaybackStatus.IDLE && contentState.highlightManager) {
     contentState.highlightManager.clearHighlights();
+  }
+
+  // Jumping to a selection stops playback first, so the idle that comes
+  // before the selection starts must not end it
+  if (contentState.pageContent) {
+    if (playbackState.status !== PlaybackStatus.IDLE) {
+      contentState.selectionStarted = true;
+    } else if (contentState.selectionStarted) {
+      restorePageContent();
+    }
   }
 
   console.log('ElevenPage Reader: State synchronized -', playbackState.status);
@@ -350,6 +416,7 @@ async function conditionalInitialize() {
 
 // Initialize
 setupMessageListener();
+setupSelectionButton(playRange);
 setupVisibilityListener();
 setupUnloadListener();
 
