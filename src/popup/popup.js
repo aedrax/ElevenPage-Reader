@@ -94,12 +94,17 @@ class PopupController {
         STORAGE_KEYS.AUTO_START
       ]);
 
+      // Set before loadVoices so the dropdown can reselect it
+      if (result[STORAGE_KEYS.SELECTED_VOICE_ID]) {
+        this.elements.voiceSelect.dataset.savedVoiceId = result[STORAGE_KEYS.SELECTED_VOICE_ID];
+      }
+
       // Load API key (masked)
       if (result[STORAGE_KEYS.API_KEY]) {
         this.elements.apiKeyInput.value = this.maskApiKey(result[STORAGE_KEYS.API_KEY]);
         this.elements.apiKeyInput.dataset.hasKey = 'true';
         this.showStatus(this.elements.apiKeyStatus, 'API key configured', 'success');
-        
+
         // Enable voice selection and load voices
         await this.loadVoices();
       }
@@ -112,11 +117,6 @@ class PopupController {
       // Load auto-start setting (default to true)
       const autoStart = result[STORAGE_KEYS.AUTO_START];
       this.elements.autoStartCheckbox.checked = autoStart !== false;
-
-      // Pre-select saved voice after voices are loaded
-      if (result[STORAGE_KEYS.SELECTED_VOICE_ID]) {
-        this.elements.voiceSelect.dataset.savedVoiceId = result[STORAGE_KEYS.SELECTED_VOICE_ID];
-      }
     } catch (error) {
       console.error('Error loading settings:', error);
     }
@@ -137,7 +137,7 @@ class PopupController {
    */
   toggleApiKeyVisibility() {
     this.apiKeyVisible = !this.apiKeyVisible;
-    
+
     if (this.apiKeyVisible) {
       // Show actual key from storage
       chrome.storage.local.get([STORAGE_KEYS.API_KEY], (result) => {
@@ -164,7 +164,7 @@ class PopupController {
    */
   async saveApiKey() {
     const apiKey = this.elements.apiKeyInput.value.trim();
-    
+
     // Don't save if it's the masked value
     if (apiKey.includes('••••')) {
       this.showStatus(this.elements.apiKeyStatus, 'Enter a new API key to save', 'info');
@@ -178,7 +178,7 @@ class PopupController {
 
     try {
       const response = await this.sendMessage(MessageType.SET_API_KEY, { apiKey });
-      
+
       if (response.success) {
         this.elements.apiKeyInput.dataset.hasKey = 'true';
         this.elements.apiKeyInput.value = this.maskApiKey(apiKey);
@@ -186,7 +186,7 @@ class PopupController {
         this.apiKeyVisible = false;
         this.elements.toggleKeyVisibility.textContent = '👁';
         this.showStatus(this.elements.apiKeyStatus, 'API key saved successfully', 'success');
-        
+
         // Load voices with new key
         await this.loadVoices();
       } else {
@@ -207,12 +207,12 @@ class PopupController {
 
     try {
       const response = await this.sendMessage(MessageType.GET_VOICES, {});
-      
+
       if (response.success && response.voices) {
         this.populateVoiceDropdown(response.voices);
         this.elements.voiceSelect.disabled = false;
         this.showStatus(this.elements.voiceStatus, `${response.voices.length} voices loaded`, 'success');
-        
+
         // Enable playback controls
         this.updatePlaybackControls();
       } else {
@@ -230,10 +230,10 @@ class PopupController {
   populateVoiceDropdown(voices) {
     const select = this.elements.voiceSelect;
     const savedVoiceId = select.dataset.savedVoiceId;
-    
+
     // Clear existing options except placeholder
     select.innerHTML = '<option value="">Select a voice...</option>';
-    
+
     // Group voices by category
     const categories = {};
     voices.forEach(voice => {
@@ -248,21 +248,21 @@ class PopupController {
     Object.keys(categories).sort().forEach(category => {
       const optgroup = document.createElement('optgroup');
       optgroup.label = category.charAt(0).toUpperCase() + category.slice(1);
-      
+
       categories[category].forEach(voice => {
         const option = document.createElement('option');
         option.value = voice.voice_id;
         option.textContent = voice.name;
         option.dataset.voiceId = voice.voice_id;
-        
+
         // Pre-select saved voice
         if (savedVoiceId && voice.voice_id === savedVoiceId) {
           option.selected = true;
         }
-        
+
         optgroup.appendChild(option);
       });
-      
+
       select.appendChild(optgroup);
     });
   }
@@ -272,12 +272,12 @@ class PopupController {
    */
   async selectVoice() {
     const voiceId = this.elements.voiceSelect.value;
-    
+
     if (!voiceId) return;
 
     try {
       const response = await this.sendMessage(MessageType.SET_VOICE, { voiceId });
-      
+
       if (response.success) {
         this.showStatus(this.elements.voiceStatus, 'Voice selected', 'success');
         this.updatePlaybackControls();
@@ -312,7 +312,7 @@ class PopupController {
   async play() {
     try {
       const response = await this.sendMessage(MessageType.PLAY, {});
-      
+
       if (!response.success) {
         this.showError(response.error || 'Failed to start playback');
       }
@@ -327,7 +327,7 @@ class PopupController {
   async pause() {
     try {
       const response = await this.sendMessage(MessageType.PAUSE, {});
-      
+
       if (!response.success) {
         this.showError(response.error || 'Failed to pause playback');
       }
@@ -342,7 +342,7 @@ class PopupController {
   async stop() {
     try {
       const response = await this.sendMessage(MessageType.STOP, {});
-      
+
       if (!response.success) {
         this.showError(response.error || 'Failed to stop playback');
       }
@@ -359,7 +359,7 @@ class PopupController {
 
     try {
       const response = await this.sendMessage(MessageType.SET_SPEED, { speed });
-      
+
       if (!response.success) {
         this.showError(response.error || 'Failed to set speed');
       }
@@ -376,7 +376,7 @@ class PopupController {
 
     try {
       const response = await this.sendMessage(MessageType.SET_AUTO_CONTINUE, { autoContinue });
-      
+
       if (!response.success) {
         // Revert checkbox state on failure
         this.elements.autoContinueCheckbox.checked = !autoContinue;
@@ -412,15 +412,15 @@ class PopupController {
     try {
       // First try to initialize (will be no-op if already initialized)
       const initResponse = await this.sendMessage(MessageType.INITIALIZE, {});
-      
+
       if (!initResponse.success) {
         this.showError(initResponse.error || 'Could not initialize on this page');
         return;
       }
-      
+
       // Then show the player
       const response = await this.sendMessage(MessageType.SHOW_PLAYER, {});
-      
+
       if (!response.success) {
         this.showError(response.error || 'Could not show player on this page');
       }
@@ -436,7 +436,7 @@ class PopupController {
   async syncState() {
     try {
       const response = await this.sendMessage(MessageType.GET_STATE, {});
-      
+
       if (response.success && response.state) {
         this.currentState = response.state;
         this.updateUI(response.state);
@@ -482,7 +482,7 @@ class PopupController {
 
     // Update status indicator
     this.elements.statusIndicator.className = 'status-indicator ' + state.status;
-    
+
     // Update status text
     const statusTexts = {
       [PlaybackStatus.IDLE]: 'Ready',
