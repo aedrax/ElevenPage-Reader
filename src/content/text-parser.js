@@ -34,6 +34,12 @@
  */
 
 /**
+ * Blocks read as paragraphs: plain <p>, and Tiptap/ProseMirror node view
+ * lines, which render as <div data-node-view-content> (as in Shipyard)
+ */
+const BLOCK_SELECTOR = 'p, [data-node-view-content]';
+
+/**
  * Elements to exclude from parsing
  */
 const EXCLUDED_SELECTORS = [
@@ -229,10 +235,11 @@ function parsePageContent(doc = document) {
 
   // A single pass keeps paragraph indices in document order, which the
   // auto-continue and skip features rely on for correct reading order
-  const elements = doc.querySelectorAll('p');
+  const elements = doc.querySelectorAll(BLOCK_SELECTOR);
 
   for (const element of elements) {
-    if (shouldExcludeElement(element)) {
+    // Read only the innermost block so nested blocks are not read twice
+    if (shouldExcludeElement(element) || element.querySelector(BLOCK_SELECTOR)) {
       continue;
     }
 

@@ -190,3 +190,23 @@ describe('Text Parser Module - Property Tests', () => {
     });
   });
 });
+
+describe('parsePageContent on editor pages', () => {
+  const parse = (bodyHtml) =>
+    parsePageContent(new JSDOM(`<!DOCTYPE html><html><body>${bodyHtml}</body></html>`).window.document)
+      .paragraphs.map(p => p.text);
+
+  it('reads Tiptap node view lines in document order', () => {
+    const line = (tag, words) =>
+      `<div data-node-view-wrapper><${tag} data-node-view-content=""><div data-node-view-content-react="" data-node-view-wrapper="">${words}</div></${tag}></div>`;
+    const html = `<div class="ProseMirror" contenteditable="true">${line('h2', 'Heading')}${line('div', 'First line.')}<p>Plain paragraph.</p>${line('div', 'Last line.')}</div>`;
+
+    expect(parse(html)).toEqual(['Heading', 'First line.', 'Plain paragraph.', 'Last line.']);
+  });
+
+  it('reads the innermost block once when blocks nest', () => {
+    const html = '<div data-node-view-content=""><p>Inside a callout.</p><div data-node-view-content="">Nested line.</div></div>';
+
+    expect(parse(html)).toEqual(['Inside a callout.', 'Nested line.']);
+  });
+});
