@@ -6,6 +6,9 @@ import { parsePageContent } from './text-parser.js';
 import { HighlightManager } from './highlight-manager.js';
 import { injectButtons, removeButtons } from './paragraph-buttons.js';
 import { FloatingPlayer, MessageType, PlaybackStatus } from './floating-player.js';
+import { watchPageChanges, sameParagraphs } from './page-watcher.js';
+
+const PAGE_SETTLE_MS = 500;
 
 // ============================================================================
 // CONTENT SCRIPT STATE AND MAIN LOGIC
@@ -16,7 +19,8 @@ let contentState = {
   parsedContent: null,
   highlightManager: null,
   floatingPlayer: null,
-  currentPlaybackState: { status: PlaybackStatus.IDLE, speed: 1.0 }
+  currentPlaybackState: { status: PlaybackStatus.IDLE, speed: 1.0 },
+  stopWatching: null
 };
 
 /**
@@ -131,11 +135,31 @@ async function initialize() {
       if (response.state.speed) contentState.floatingPlayer.updateSpeed(response.state.speed);
     }
 
+    contentState.stopWatching = watchPageChanges(document, refreshParagraphs, PAGE_SETTLE_MS);
     contentState.initialized = true;
     console.log('ElevenPage Reader: Content script initialized successfully');
   } catch (error) {
     console.error('ElevenPage Reader: Error initializing content script:', error);
   }
+}
+
+/**
+ * Re-reads paragraphs after the page re-renders or navigates in place.
+ * Skipped during playback so paragraph indices stay stable while reading.
+ */
+function refreshParagraphs() {
+  if (contentState.currentPlaybackState.status !== PlaybackStatus.IDLE) return;
+  const parsed = parsePageContent(document);
+  if (sameParagraphs(parsed, contentState.parsedContent)) return;
+
+  contentState.parsedContent = parsed;
+  contentState.highlightManager.setParsedContent(parsed);
+  removeButtons();
+  injectButtons(parsed.paragraphs);
+  sendMessage({
+    type: MessageType.SET_TOTAL_PARAGRAPHS,
+    payload: { totalParagraphs: parsed.paragraphs.length }
+  });
 }
 
 /**
@@ -149,6 +173,11 @@ function cleanup() {
   if (contentState.highlightManager) {
     contentState.highlightManager.clearHighlights();
     contentState.highlightManager = null;
+  }
+
+  if (contentState.stopWatching) {
+    contentState.stopWatching();
+    contentState.stopWatching = null;
   }
 
   // Remove paragraph buttons
